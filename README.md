@@ -51,7 +51,7 @@ conturn_off
 
 Settings are stored in `<exe-name>.ini` (e.g. `conturn.ini`) in the same directory as the executable.
 
-You can customize the overlay position, font size, font color, and font family under the `[Overlay]` section. Missing options are automatically added with their default values on startup:
+You can customize the overlay position, font size, font color, and font family under the `[Overlay]` section. Missing options are automatically added with their default values on startup. Changes under `[Overlay]` are automatically hot-reloaded on HUD display (checked at most once every 5 seconds when the `.ini` file hash changes), without needing to restart `conturn`:
 
 ```ini
 [conturn]
