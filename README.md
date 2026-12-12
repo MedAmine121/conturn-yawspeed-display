@@ -51,7 +51,7 @@ conturn_off
 
 Settings are stored in `<exe-name>.ini` (e.g. `conturn.ini`) in the same directory as the executable.
 
-You can customize the overlay position and font size under the `[Overlay]` section:
+You can customize the overlay position, font size, font color, and font family under the `[Overlay]` section. Missing options are automatically added with their default values on startup:
 
 ```ini
 [conturn]
@@ -61,6 +61,8 @@ GamePath=C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Off
 X=40
 Y=40
 FontSize=80
+FontColor=#FFFFFF
+FontFamily=Segoe UI
 ```
 
 ### Overlay Options
@@ -69,7 +71,9 @@ FontSize=80
 |---|---|---|
 | `X` | `40` | Horizontal coordinate of the overlay in pixels (from the left of the screen). Negative values can be used for secondary monitors. |
 | `Y` | `40` | Vertical coordinate of the overlay in pixels (from the top of the screen). |
-| `FontSize` | `80` | Font size of the displayed yawspeed value in pixels. |
+| `FontSize` | `80` | Font size of the displayed yawspeed value in pixels (`1`–`500`). Invalid values fall back to `80`. |
+| `FontColor` | `#FFFFFF` | Text color of the overlay. Accepts `#RRGGBB`, `#RGB`, `0xRRGGBB`, `RRGGBB`, `R,G,B` (`0`–`255`), or standard color names (`white`, `red`, `green`, `lime`, `blue`, `yellow`, `cyan`, `magenta`, `orange`, `purple`, `pink`, `gray`, `black`). Invalid values fall back to `#FFFFFF`. |
+| `FontFamily` | `Segoe UI` | Installed Windows font family name. If the font cannot be found on Windows or the value is invalid, falls back to `Segoe UI`. |
 
 ## How it works
 

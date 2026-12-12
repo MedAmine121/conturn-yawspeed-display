@@ -1,5 +1,8 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include <cwchar>
+#include <cwctype>
+#include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <optional>
 #include <algorithm>
@@ -366,9 +369,356 @@ private:
     CreateMenu_t create_menu;
 };
 
+namespace overlay_config {
+
+inline constexpr int DEFAULT_X = 40;
+inline constexpr int DEFAULT_Y = 40;
+inline constexpr int DEFAULT_FONT_SIZE = 80;
+inline constexpr int MIN_FONT_SIZE = 1;
+inline constexpr int MAX_FONT_SIZE = 500;
+inline constexpr COLORREF DEFAULT_FONT_COLOR = RGB(255, 255, 255);
+inline constexpr const wchar_t *DEFAULT_FONT_COLOR_STR = L"#FFFFFF";
+inline constexpr const wchar_t *DEFAULT_FONT_FAMILY = L"Segoe UI";
+inline constexpr const wchar_t *MISSING_SENTINEL = L"\x01__MISSING__\x01";
+
+using IniKey = std::pair<const wchar_t *, const wchar_t *>;
+
+struct FontEnumState
+{
+    const wchar_t *target;
+    wchar_t matched[LF_FACESIZE];
+    bool found;
+};
+
+inline int CALLBACK enum_font_family_proc(const LOGFONTW *lpelfe, const TEXTMETRICW *, DWORD, LPARAM lParam)
+{
+    auto *state = reinterpret_cast<FontEnumState *>(lParam);
+    if (lpelfe && _wcsicmp(lpelfe->lfFaceName, state->target) == 0) {
+        std::swprintf(state->matched, std::size(state->matched), L"%s", lpelfe->lfFaceName);
+        state->found = true;
+        return 0;
+    }
+    return 1;
+}
+
+inline void trim_range(const wchar_t *str, const wchar_t *&out_start, const wchar_t *&out_end)
+{
+    out_start = str;
+    while (*out_start && std::iswspace(static_cast<wint_t>(*out_start))) {
+        ++out_start;
+    }
+    out_end = out_start + std::wcslen(out_start);
+    while (out_end > out_start && std::iswspace(static_cast<wint_t>(*(out_end - 1)))) {
+        --out_end;
+    }
+}
+
+inline bool resolve_installed_font_family(const wchar_t *raw, wchar_t (&out_family)[LF_FACESIZE])
+{
+    if (!raw) {
+        return false;
+    }
+
+    const wchar_t *start = nullptr;
+    const wchar_t *end = nullptr;
+    trim_range(raw, start, end);
+
+    size_t len = static_cast<size_t>(end - start);
+    if (len == 0 || len >= LF_FACESIZE || start[0] == L'@') {
+        return false;
+    }
+
+    wchar_t trimmed[LF_FACESIZE] = {};
+    std::copy_n(start, len, trimmed);
+    trimmed[len] = L'\0';
+
+    HDC hdc = GetDC(nullptr);
+    if (!hdc) {
+        return false;
+    }
+
+    LOGFONTW lf = {};
+    lf.lfCharSet = DEFAULT_CHARSET;
+    std::copy_n(trimmed, len + 1, lf.lfFaceName);
+
+    FontEnumState state = {trimmed, L"", false};
+    EnumFontFamiliesExW(hdc, &lf, enum_font_family_proc, reinterpret_cast<LPARAM>(&state), 0);
+    ReleaseDC(nullptr, hdc);
+
+    if (state.found) {
+        std::swprintf(out_family, std::size(out_family), L"%s", state.matched);
+        return true;
+    }
+    return false;
+}
+
+inline std::optional<int> parse_int(const wchar_t *str)
+{
+    if (!str) {
+        return std::nullopt;
+    }
+
+    const wchar_t *start = nullptr;
+    const wchar_t *end = nullptr;
+    trim_range(str, start, end);
+    if (start == end) {
+        return std::nullopt;
+    }
+
+    errno = 0;
+    wchar_t *parse_end = nullptr;
+    long val = std::wcstol(start, &parse_end, 10);
+    if (parse_end != end || errno == ERANGE || val < INT_MIN || val > INT_MAX) {
+        return std::nullopt;
+    }
+    return static_cast<int>(val);
+}
+
+inline int hex_digit_value(wchar_t c)
+{
+    if (c >= L'0' && c <= L'9') return c - L'0';
+    if (c >= L'a' && c <= L'f') return 10 + (c - L'a');
+    return 10 + (c - L'A');
+}
+
+inline std::optional<COLORREF> parse_color(const wchar_t *str)
+{
+    if (!str) {
+        return std::nullopt;
+    }
+
+    const wchar_t *start = nullptr;
+    const wchar_t *end = nullptr;
+    trim_range(str, start, end);
+    size_t len = static_cast<size_t>(end - start);
+    if (len == 0 || len >= 64) {
+        return std::nullopt;
+    }
+
+    wchar_t trimmed[64] = {};
+    std::copy_n(start, len, trimmed);
+    trimmed[len] = L'\0';
+
+    struct NamedColor {
+        const wchar_t *name;
+        COLORREF color;
+    };
+    static constexpr NamedColor NAMED_COLORS[] = {
+        {L"white",   RGB(255, 255, 255)},
+        {L"black",   RGB(0, 0, 0)},
+        {L"red",     RGB(255, 0, 0)},
+        {L"green",   RGB(0, 128, 0)},
+        {L"lime",    RGB(0, 255, 0)},
+        {L"blue",    RGB(0, 0, 255)},
+        {L"yellow",  RGB(255, 255, 0)},
+        {L"cyan",    RGB(0, 255, 255)},
+        {L"aqua",    RGB(0, 255, 255)},
+        {L"magenta", RGB(255, 0, 255)},
+        {L"fuchsia", RGB(255, 0, 255)},
+        {L"orange",  RGB(255, 165, 0)},
+        {L"purple",  RGB(128, 0, 128)},
+        {L"pink",    RGB(255, 192, 203)},
+        {L"gray",    RGB(128, 128, 128)},
+        {L"grey",    RGB(128, 128, 128)},
+    };
+    for (const auto &entry : NAMED_COLORS) {
+        if (_wcsicmp(trimmed, entry.name) == 0) {
+            return entry.color;
+        }
+    }
+
+    if (std::wcschr(trimmed, L',') != nullptr) {
+        int channels[3] = {};
+        const wchar_t *p = trimmed;
+        for (int i = 0; i < 3; ++i) {
+            while (*p && std::iswspace(static_cast<wint_t>(*p))) {
+                ++p;
+            }
+            if (*p < L'0' || *p > L'9') {
+                return std::nullopt;
+            }
+            int val = 0;
+            while (*p >= L'0' && *p <= L'9') {
+                val = val * 10 + (*p - L'0');
+                if (val > 255) {
+                    return std::nullopt;
+                }
+                ++p;
+            }
+            channels[i] = val;
+            while (*p && std::iswspace(static_cast<wint_t>(*p))) {
+                ++p;
+            }
+            if (i < 2) {
+                if (*p != L',') {
+                    return std::nullopt;
+                }
+                ++p;
+            } else if (*p != L'\0') {
+                return std::nullopt;
+            }
+        }
+        return RGB(channels[0], channels[1], channels[2]);
+    }
+
+    const wchar_t *hex = trimmed;
+    size_t hex_len = len;
+    bool allow_short = false;
+    if (hex[0] == L'#') {
+        ++hex;
+        --hex_len;
+        allow_short = true;
+    } else if (hex_len >= 2 && hex[0] == L'0' && (hex[1] == L'x' || hex[1] == L'X')) {
+        hex += 2;
+        hex_len -= 2;
+    }
+
+    if (hex_len != 6 && !(allow_short && hex_len == 3)) {
+        return std::nullopt;
+    }
+
+    for (size_t i = 0; i < hex_len; ++i) {
+        if (!std::iswxdigit(static_cast<wint_t>(hex[i]))) {
+            return std::nullopt;
+        }
+    }
+
+    if (hex_len == 3) {
+        int r = hex_digit_value(hex[0]) * 17;
+        int g = hex_digit_value(hex[1]) * 17;
+        int b = hex_digit_value(hex[2]) * 17;
+        return RGB(r, g, b);
+    }
+
+    int r = (hex_digit_value(hex[0]) << 4) | hex_digit_value(hex[1]);
+    int g = (hex_digit_value(hex[2]) << 4) | hex_digit_value(hex[3]);
+    int b = (hex_digit_value(hex[4]) << 4) | hex_digit_value(hex[5]);
+    return RGB(r, g, b);
+}
+
+inline bool ini_has_any_key(const wchar_t *ini_path, std::initializer_list<IniKey> locations)
+{
+    wchar_t buffer[256];
+    for (const auto &[section, key] : locations) {
+        GetPrivateProfileStringW(section, key, MISSING_SENTINEL, buffer, static_cast<DWORD>(std::size(buffer)), ini_path);
+        if (std::wcscmp(buffer, MISSING_SENTINEL) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline int read_ini_int(const wchar_t *ini_path, std::initializer_list<IniKey> locations, int default_val)
+{
+    wchar_t buffer[256];
+    for (const auto &[section, key] : locations) {
+        GetPrivateProfileStringW(section, key, MISSING_SENTINEL, buffer, static_cast<DWORD>(std::size(buffer)), ini_path);
+        if (std::wcscmp(buffer, MISSING_SENTINEL) != 0) {
+            auto parsed = parse_int(buffer);
+            return parsed ? *parsed : default_val;
+        }
+    }
+    return default_val;
+}
+
+inline int read_ini_font_size(const wchar_t *ini_path, std::initializer_list<IniKey> locations)
+{
+    int val = read_ini_int(ini_path, locations, DEFAULT_FONT_SIZE);
+    return (val >= MIN_FONT_SIZE && val <= MAX_FONT_SIZE) ? val : DEFAULT_FONT_SIZE;
+}
+
+inline COLORREF read_ini_color(const wchar_t *ini_path, std::initializer_list<IniKey> locations, COLORREF default_val)
+{
+    wchar_t buffer[256];
+    for (const auto &[section, key] : locations) {
+        GetPrivateProfileStringW(section, key, MISSING_SENTINEL, buffer, static_cast<DWORD>(std::size(buffer)), ini_path);
+        if (std::wcscmp(buffer, MISSING_SENTINEL) != 0) {
+            auto parsed = parse_color(buffer);
+            return parsed ? *parsed : default_val;
+        }
+    }
+    return default_val;
+}
+
+inline void read_ini_font_family(const wchar_t *ini_path, std::initializer_list<IniKey> locations, wchar_t (&out_family)[LF_FACESIZE])
+{
+    std::swprintf(out_family, std::size(out_family), L"%s", DEFAULT_FONT_FAMILY);
+
+    wchar_t buffer[256];
+    for (const auto &[section, key] : locations) {
+        GetPrivateProfileStringW(section, key, MISSING_SENTINEL, buffer, static_cast<DWORD>(std::size(buffer)), ini_path);
+        if (std::wcscmp(buffer, MISSING_SENTINEL) != 0) {
+            if (!resolve_installed_font_family(buffer, out_family)) {
+                std::swprintf(out_family, std::size(out_family), L"%s", DEFAULT_FONT_FAMILY);
+            }
+            return;
+        }
+    }
+}
+
+inline void ensure_ini_overlay_defaults(const wchar_t *ini_path, const wchar_t *app_section)
+{
+    bool has_x = ini_has_any_key(ini_path, {
+        {L"Overlay", L"X"},
+        {app_section, L"OverlayX"},
+        {app_section, L"X"}
+    });
+
+    bool has_y = ini_has_any_key(ini_path, {
+        {L"Overlay", L"Y"},
+        {app_section, L"OverlayY"},
+        {app_section, L"Y"}
+    });
+
+    bool has_font_size = ini_has_any_key(ini_path, {
+        {L"Overlay", L"FontSize"},
+        {L"Overlay", L"Size"},
+        {app_section, L"OverlayFontSize"},
+        {app_section, L"FontSize"}
+    });
+
+    bool has_font_color = ini_has_any_key(ini_path, {
+        {L"Overlay", L"FontColor"},
+        {L"Overlay", L"Color"},
+        {app_section, L"OverlayFontColor"},
+        {app_section, L"FontColor"}
+    });
+
+    bool has_font_family = ini_has_any_key(ini_path, {
+        {L"Overlay", L"FontFamily"},
+        {L"Overlay", L"Font"},
+        {app_section, L"OverlayFontFamily"},
+        {app_section, L"FontFamily"}
+    });
+
+    if (!has_x) {
+        WritePrivateProfileStringW(L"Overlay", L"X", L"40", ini_path);
+    }
+    if (!has_y) {
+        WritePrivateProfileStringW(L"Overlay", L"Y", L"40", ini_path);
+    }
+    if (!has_font_size) {
+        WritePrivateProfileStringW(L"Overlay", L"FontSize", L"80", ini_path);
+    }
+    if (!has_font_color) {
+        WritePrivateProfileStringW(L"Overlay", L"FontColor", DEFAULT_FONT_COLOR_STR, ini_path);
+    }
+    if (!has_font_family) {
+        WritePrivateProfileStringW(L"Overlay", L"FontFamily", DEFAULT_FONT_FAMILY, ini_path);
+    }
+}
+
+}
+
 struct OsdOverlay
 {
-    OsdOverlay(int x = 40, int y = 40, int font_size = 80)
+    OsdOverlay(
+        int x = overlay_config::DEFAULT_X,
+        int y = overlay_config::DEFAULT_Y,
+        int font_size = overlay_config::DEFAULT_FONT_SIZE,
+        COLORREF font_color = overlay_config::DEFAULT_FONT_COLOR,
+        const wchar_t *font_family = overlay_config::DEFAULT_FONT_FAMILY
+    )
     {
         auto instance = GetModuleHandle(nullptr);
 
@@ -380,7 +730,16 @@ struct OsdOverlay
         cls.hbrBackground = nullptr;
         RegisterClassExW(&cls);
 
-        font_size_ = (font_size > 0) ? font_size : 80;
+        font_size_ = (font_size >= overlay_config::MIN_FONT_SIZE && font_size <= overlay_config::MAX_FONT_SIZE)
+            ? font_size
+            : overlay_config::DEFAULT_FONT_SIZE;
+        font_color_ = font_color;
+        color_key_ = (font_color_ == RGB(1, 1, 1)) ? RGB(2, 2, 2) : RGB(1, 1, 1);
+
+        if (!overlay_config::resolve_installed_font_family(font_family, font_family_)) {
+            std::swprintf(font_family_, std::size(font_family_), L"%s", overlay_config::DEFAULT_FONT_FAMILY);
+        }
+
         int width = std::max(500, font_size_ * 8);
         int height = std::max(120, static_cast<int>(font_size_ * 1.6));
 
@@ -392,7 +751,7 @@ struct OsdOverlay
         );
 
         if (hwnd) {
-            SetLayeredWindowAttributes(hwnd, COLOR_KEY, 0, LWA_COLORKEY);
+            SetLayeredWindowAttributes(hwnd, color_key_, 0, LWA_COLORKEY);
         }
     }
 
@@ -419,7 +778,6 @@ struct OsdOverlay
 
 private:
     static constexpr UINT_PTR TIMER_ID = 1001;
-    static constexpr COLORREF COLOR_KEY = RGB(1, 1, 1);
 
     static void draw_outlined_text(HDC hdc, const wchar_t *text, RECT rc, HFONT font)
     {
@@ -440,7 +798,7 @@ private:
             }
         }
 
-        SetTextColor(hdc, RGB(255, 255, 255));
+        SetTextColor(hdc, font_color_);
         DrawTextW(hdc, text, -1, &rc, DT_LEFT | DT_TOP | DT_SINGLELINE);
 
         SelectObject(hdc, oldFont);
@@ -469,14 +827,14 @@ private:
                 HBITMAP memBmp = CreateCompatibleBitmap(hdc, rc.right - rc.left, rc.bottom - rc.top);
                 HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(memDC, memBmp));
 
-                HBRUSH keyBrush = CreateSolidBrush(COLOR_KEY);
+                HBRUSH keyBrush = CreateSolidBrush(color_key_);
                 FillRect(memDC, &rc, keyBrush);
                 DeleteObject(keyBrush);
 
                 HFONT font = CreateFontW(
                     font_size_, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                    CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI"
+                    CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, font_family_
                 );
 
                 draw_outlined_text(memDC, text_, rc, font);
@@ -501,7 +859,10 @@ private:
 
     HWND hwnd = nullptr;
     static inline wchar_t text_[64] = L"";
-    static inline int font_size_ = 80;
+    static inline int font_size_ = overlay_config::DEFAULT_FONT_SIZE;
+    static inline COLORREF color_key_ = RGB(1, 1, 1);
+    static inline COLORREF font_color_ = overlay_config::DEFAULT_FONT_COLOR;
+    static inline wchar_t font_family_[LF_FACESIZE] = L"Segoe UI";
 };
 
 struct ConVar
@@ -713,34 +1074,46 @@ struct App
         create_con_log_file();
         create_cfg_file();
 
-        ensure_ini_overlay_defaults(ini_path);
+        overlay_config::ensure_ini_overlay_defaults(ini_path, version_info.name);
 
-        int overlay_x = read_ini_int(ini_path, {
+        int overlay_x = overlay_config::read_ini_int(ini_path, {
             {L"Overlay", L"X"},
             {version_info.name, L"OverlayX"},
             {version_info.name, L"X"}
-        }, 40);
+        }, overlay_config::DEFAULT_X);
 
-        int overlay_y = read_ini_int(ini_path, {
+        int overlay_y = overlay_config::read_ini_int(ini_path, {
             {L"Overlay", L"Y"},
             {version_info.name, L"OverlayY"},
             {version_info.name, L"Y"}
-        }, 40);
+        }, overlay_config::DEFAULT_Y);
 
-        int overlay_font_size = read_ini_int(ini_path, {
+        int overlay_font_size = overlay_config::read_ini_font_size(ini_path, {
             {L"Overlay", L"FontSize"},
             {L"Overlay", L"Size"},
             {version_info.name, L"OverlayFontSize"},
             {version_info.name, L"FontSize"}
-        }, 80);
-        if (overlay_font_size <= 0) {
-            overlay_font_size = 80;
-        }
+        });
+
+        COLORREF overlay_font_color = overlay_config::read_ini_color(ini_path, {
+            {L"Overlay", L"FontColor"},
+            {L"Overlay", L"Color"},
+            {version_info.name, L"OverlayFontColor"},
+            {version_info.name, L"FontColor"}
+        }, overlay_config::DEFAULT_FONT_COLOR);
+
+        wchar_t overlay_font_family[LF_FACESIZE];
+        overlay_config::read_ini_font_family(ini_path, {
+            {L"Overlay", L"FontFamily"},
+            {L"Overlay", L"Font"},
+            {version_info.name, L"OverlayFontFamily"},
+            {version_info.name, L"FontFamily"}
+        }, overlay_font_family);
 
         auto hwnd = win32::create_window(version_info.name, version_info.name, window_proc);
         CtrlSignalHandler ctrl_signal_handler(hwnd);
         tray_icon.emplace(hwnd, version_info.title, create_tray_menu);
-        osd.emplace(overlay_x, overlay_y, overlay_font_size);
+        osd.emplace(overlay_x, overlay_y, overlay_font_size, overlay_font_color, overlay_font_family);
 
         HANDLE game_process = nullptr;
         std::optional<bool> last_connected;
@@ -916,48 +1289,6 @@ private:
         info.lpstrDefExt = nullptr;
         info.FlagsEx = 0;
         return GetOpenFileNameW(&info);
-    }
-
-    static int read_ini_int(const wchar_t *ini_path, std::initializer_list<std::pair<const wchar_t *, const wchar_t *>> locations, int default_val)
-    {
-        wchar_t buffer[64];
-        for (const auto &[section, key] : locations) {
-            if (GetPrivateProfileStringW(section, key, L"", buffer, std::size(buffer), ini_path) > 0) {
-                wchar_t *end = nullptr;
-                long val = std::wcstol(buffer, &end, 10);
-                if (end != buffer) {
-                    return static_cast<int>(val);
-                }
-            }
-        }
-        return default_val;
-    }
-
-    static void ensure_ini_overlay_defaults(const wchar_t *ini_path)
-    {
-        wchar_t buffer[64];
-        bool has_x = GetPrivateProfileStringW(L"Overlay", L"X", L"", buffer, std::size(buffer), ini_path) > 0 ||
-                     GetPrivateProfileStringW(version_info.name, L"OverlayX", L"", buffer, std::size(buffer), ini_path) > 0 ||
-                     GetPrivateProfileStringW(version_info.name, L"X", L"", buffer, std::size(buffer), ini_path) > 0;
-
-        bool has_y = GetPrivateProfileStringW(L"Overlay", L"Y", L"", buffer, std::size(buffer), ini_path) > 0 ||
-                     GetPrivateProfileStringW(version_info.name, L"OverlayY", L"", buffer, std::size(buffer), ini_path) > 0 ||
-                     GetPrivateProfileStringW(version_info.name, L"Y", L"", buffer, std::size(buffer), ini_path) > 0;
-
-        bool has_font = GetPrivateProfileStringW(L"Overlay", L"FontSize", L"", buffer, std::size(buffer), ini_path) > 0 ||
-                        GetPrivateProfileStringW(L"Overlay", L"Size", L"", buffer, std::size(buffer), ini_path) > 0 ||
-                        GetPrivateProfileStringW(version_info.name, L"OverlayFontSize", L"", buffer, std::size(buffer), ini_path) > 0 ||
-                        GetPrivateProfileStringW(version_info.name, L"FontSize", L"", buffer, std::size(buffer), ini_path) > 0;
-
-        if (!has_x) {
-            WritePrivateProfileStringW(L"Overlay", L"X", L"40", ini_path);
-        }
-        if (!has_y) {
-            WritePrivateProfileStringW(L"Overlay", L"Y", L"40", ini_path);
-        }
-        if (!has_font) {
-            WritePrivateProfileStringW(L"Overlay", L"FontSize", L"80", ini_path);
-        }
     }
 
     static void create_cfg_file()
