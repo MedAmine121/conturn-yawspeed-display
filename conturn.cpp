@@ -3,6 +3,7 @@
 #include <cwctype>
 #include <cerrno>
 #include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <optional>
 #include <algorithm>
@@ -708,17 +709,113 @@ inline void ensure_ini_overlay_defaults(const wchar_t *ini_path, const wchar_t *
     }
 }
 
+inline constexpr ULONGLONG HOT_RELOAD_DEBOUNCE_MS = 5000;
+
+struct OverlayConfig
+{
+    int x = DEFAULT_X;
+    int y = DEFAULT_Y;
+    int font_size = DEFAULT_FONT_SIZE;
+    COLORREF font_color = DEFAULT_FONT_COLOR;
+    wchar_t font_family[LF_FACESIZE] = L"Segoe UI";
+
+    bool operator==(const OverlayConfig &other) const
+    {
+        return x == other.x
+            && y == other.y
+            && font_size == other.font_size
+            && font_color == other.font_color
+            && std::wcscmp(font_family, other.font_family) == 0;
+    }
+
+    bool operator!=(const OverlayConfig &other) const
+    {
+        return !(*this == other);
+    }
+};
+
+inline std::optional<std::uint64_t> compute_file_hash(const wchar_t *path)
+{
+    HANDLE file = CreateFileW(
+        path,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (file == INVALID_HANDLE_VALUE) {
+        return std::nullopt;
+    }
+
+    std::uint64_t hash = 14695981039346656037ULL;
+    constexpr std::uint64_t FNV_PRIME = 1099511628211ULL;
+
+    std::uint8_t buffer[4096];
+    DWORD bytes_read = 0;
+    while (ReadFile(file, buffer, sizeof(buffer), &bytes_read, nullptr)) {
+        if (bytes_read == 0) {
+            CloseHandle(file);
+            return hash;
+        }
+        for (DWORD i = 0; i < bytes_read; ++i) {
+            hash ^= buffer[i];
+            hash *= FNV_PRIME;
+        }
+    }
+
+    CloseHandle(file);
+    return std::nullopt;
+}
+
+inline OverlayConfig load_overlay_config(const wchar_t *ini_path, const wchar_t *app_section)
+{
+    // Flush Win32's per-process INI cache so external edits are visible on reload.
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, ini_path);
+
+    OverlayConfig cfg;
+    cfg.x = read_ini_int(ini_path, {
+        {L"Overlay", L"X"},
+        {app_section, L"OverlayX"},
+        {app_section, L"X"}
+    }, DEFAULT_X);
+
+    cfg.y = read_ini_int(ini_path, {
+        {L"Overlay", L"Y"},
+        {app_section, L"OverlayY"},
+        {app_section, L"Y"}
+    }, DEFAULT_Y);
+
+    cfg.font_size = read_ini_font_size(ini_path, {
+        {L"Overlay", L"FontSize"},
+        {L"Overlay", L"Size"},
+        {app_section, L"OverlayFontSize"},
+        {app_section, L"FontSize"}
+    });
+
+    cfg.font_color = read_ini_color(ini_path, {
+        {L"Overlay", L"FontColor"},
+        {L"Overlay", L"Color"},
+        {app_section, L"OverlayFontColor"},
+        {app_section, L"FontColor"}
+    }, DEFAULT_FONT_COLOR);
+
+    read_ini_font_family(ini_path, {
+        {L"Overlay", L"FontFamily"},
+        {L"Overlay", L"Font"},
+        {app_section, L"OverlayFontFamily"},
+        {app_section, L"FontFamily"}
+    }, cfg.font_family);
+
+    return cfg;
+}
+
 }
 
 struct OsdOverlay
 {
-    OsdOverlay(
-        int x = overlay_config::DEFAULT_X,
-        int y = overlay_config::DEFAULT_Y,
-        int font_size = overlay_config::DEFAULT_FONT_SIZE,
-        COLORREF font_color = overlay_config::DEFAULT_FONT_COLOR,
-        const wchar_t *font_family = overlay_config::DEFAULT_FONT_FAMILY
-    )
+    explicit OsdOverlay(const overlay_config::OverlayConfig &cfg = {})
     {
         auto instance = GetModuleHandle(nullptr);
 
@@ -730,13 +827,13 @@ struct OsdOverlay
         cls.hbrBackground = nullptr;
         RegisterClassExW(&cls);
 
-        font_size_ = (font_size >= overlay_config::MIN_FONT_SIZE && font_size <= overlay_config::MAX_FONT_SIZE)
-            ? font_size
+        font_size_ = (cfg.font_size >= overlay_config::MIN_FONT_SIZE && cfg.font_size <= overlay_config::MAX_FONT_SIZE)
+            ? cfg.font_size
             : overlay_config::DEFAULT_FONT_SIZE;
-        font_color_ = font_color;
+        font_color_ = cfg.font_color;
         color_key_ = (font_color_ == RGB(1, 1, 1)) ? RGB(2, 2, 2) : RGB(1, 1, 1);
 
-        if (!overlay_config::resolve_installed_font_family(font_family, font_family_)) {
+        if (!overlay_config::resolve_installed_font_family(cfg.font_family, font_family_)) {
             std::swprintf(font_family_, std::size(font_family_), L"%s", overlay_config::DEFAULT_FONT_FAMILY);
         }
 
@@ -746,7 +843,7 @@ struct OsdOverlay
         hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             L"ConturnOSD", L"ConturnOSD", WS_POPUP,
-            x, y, width, height,
+            cfg.x, cfg.y, width, height,
             nullptr, nullptr, instance, nullptr
         );
 
@@ -759,6 +856,32 @@ struct OsdOverlay
     {
         if (hwnd) {
             DestroyWindow(hwnd);
+        }
+    }
+
+    void apply_config(const overlay_config::OverlayConfig &cfg)
+    {
+        font_size_ = (cfg.font_size >= overlay_config::MIN_FONT_SIZE && cfg.font_size <= overlay_config::MAX_FONT_SIZE)
+            ? cfg.font_size
+            : overlay_config::DEFAULT_FONT_SIZE;
+        font_color_ = cfg.font_color;
+        COLORREF new_color_key = (font_color_ == RGB(1, 1, 1)) ? RGB(2, 2, 2) : RGB(1, 1, 1);
+
+        if (!overlay_config::resolve_installed_font_family(cfg.font_family, font_family_)) {
+            std::swprintf(font_family_, std::size(font_family_), L"%s", overlay_config::DEFAULT_FONT_FAMILY);
+        }
+
+        if (hwnd) {
+            if (new_color_key != color_key_) {
+                color_key_ = new_color_key;
+                SetLayeredWindowAttributes(hwnd, color_key_, 0, LWA_COLORKEY);
+            }
+
+            int width = std::max(500, font_size_ * 8);
+            int height = std::max(120, static_cast<int>(font_size_ * 1.6));
+            SetWindowPos(hwnd, nullptr, cfg.x, cfg.y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+        } else {
+            color_key_ = new_color_key;
         }
     }
 
@@ -1076,44 +1199,14 @@ struct App
 
         overlay_config::ensure_ini_overlay_defaults(ini_path, version_info.name);
 
-        int overlay_x = overlay_config::read_ini_int(ini_path, {
-            {L"Overlay", L"X"},
-            {version_info.name, L"OverlayX"},
-            {version_info.name, L"X"}
-        }, overlay_config::DEFAULT_X);
-
-        int overlay_y = overlay_config::read_ini_int(ini_path, {
-            {L"Overlay", L"Y"},
-            {version_info.name, L"OverlayY"},
-            {version_info.name, L"Y"}
-        }, overlay_config::DEFAULT_Y);
-
-        int overlay_font_size = overlay_config::read_ini_font_size(ini_path, {
-            {L"Overlay", L"FontSize"},
-            {L"Overlay", L"Size"},
-            {version_info.name, L"OverlayFontSize"},
-            {version_info.name, L"FontSize"}
-        });
-
-        COLORREF overlay_font_color = overlay_config::read_ini_color(ini_path, {
-            {L"Overlay", L"FontColor"},
-            {L"Overlay", L"Color"},
-            {version_info.name, L"OverlayFontColor"},
-            {version_info.name, L"FontColor"}
-        }, overlay_config::DEFAULT_FONT_COLOR);
-
-        wchar_t overlay_font_family[LF_FACESIZE];
-        overlay_config::read_ini_font_family(ini_path, {
-            {L"Overlay", L"FontFamily"},
-            {L"Overlay", L"Font"},
-            {version_info.name, L"OverlayFontFamily"},
-            {version_info.name, L"FontFamily"}
-        }, overlay_font_family);
+        overlay_cfg = overlay_config::load_overlay_config(ini_path, version_info.name);
+        ini_hash = overlay_config::compute_file_hash(ini_path);
+        last_ini_check_tick = GetTickCount64();
 
         auto hwnd = win32::create_window(version_info.name, version_info.name, window_proc);
         CtrlSignalHandler ctrl_signal_handler(hwnd);
         tray_icon.emplace(hwnd, version_info.title, create_tray_menu);
-        osd.emplace(overlay_x, overlay_y, overlay_font_size, overlay_font_color, overlay_font_family);
+        osd.emplace(overlay_cfg);
 
         HANDLE game_process = nullptr;
         std::optional<bool> last_connected;
@@ -1332,6 +1425,30 @@ _cl_yawspeed
         DeleteFileW(con_log_path);
     }
 
+    static void maybe_reload_overlay_config()
+    {
+        ULONGLONG now = GetTickCount64();
+        if (now - last_ini_check_tick < overlay_config::HOT_RELOAD_DEBOUNCE_MS) {
+            return;
+        }
+        last_ini_check_tick = now;
+
+        auto new_hash = overlay_config::compute_file_hash(ini_path);
+        if (!new_hash || (ini_hash && *new_hash == *ini_hash)) {
+            return;
+        }
+
+        ini_hash = new_hash;
+
+        auto new_cfg = overlay_config::load_overlay_config(ini_path, version_info.name);
+        if (new_cfg != overlay_cfg) {
+            overlay_cfg = new_cfg;
+            if (osd) {
+                osd->apply_config(overlay_cfg);
+            }
+        }
+    }
+
     static void handle_con_line(const char *line)
     {
         if (0 == std::strncmp(line, "[engine] ", 9)) {
@@ -1345,10 +1462,12 @@ _cl_yawspeed
 
         if (yawspeed->parse_con_cvar_line(line)) {
             if (osd) {
+                maybe_reload_overlay_config();
                 osd->show(yawspeed->value);
             }
         } else if (yawspeed_alt->parse_con_cvar_line(line)) {
             if (osd) {
+                maybe_reload_overlay_config();
                 osd->show(yawspeed_alt->value);
             }
         }
@@ -1370,6 +1489,9 @@ _cl_yawspeed
     inline static std::optional<ConVar> yawspeed_alt;
     inline static std::optional<TrayIcon> tray_icon;
     inline static std::optional<OsdOverlay> osd;
+    inline static overlay_config::OverlayConfig overlay_cfg;
+    inline static std::optional<std::uint64_t> ini_hash;
+    inline static ULONGLONG last_ini_check_tick = 0;
 };
 
 int main(int argc, char *argv[])
